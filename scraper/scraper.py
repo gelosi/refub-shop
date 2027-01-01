@@ -3,7 +3,7 @@ from bs4 import BeautifulSoup
 import json
 import re
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 import time
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -12,8 +12,10 @@ from html import unescape, escape
 from urllib.parse import urljoin
 
 if __package__:
+    from .price_history import apply_price_history
     from .verify_data import collect_metrics, product_identity
 else:
+    from price_history import apply_price_history
     from verify_data import collect_metrics, product_identity
 
 def fetch_exchange_rates():
@@ -1148,6 +1150,8 @@ VIEWS_CSS = r"""
         .chip { display: inline-block; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--frame-accent); font-size: 12px; font-weight: 600; margin: 0 4px 4px 0; white-space: nowrap; }
         a.chip:hover { border-color: var(--accent); color: var(--accent); }
         .best-badge { color: var(--price); font-weight: 600; }
+        .price-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
+        .price-note.down { color: var(--price); font-weight: 600; }
         .pick-empty { opacity: 0.6; }
         .pick-empty .image-container { color: var(--muted); font-size: 13px; }
         .pick-where { font-size: 12px; color: var(--muted); margin-top: 10px; }
@@ -1203,6 +1207,18 @@ VIEWS_JS = r"""
 
         function originalPriceText(p) {
             return p.original_price != null ? `${p.original_price.toFixed(2)} ${p.original_currency}` : '';
+        }
+
+        // "Price changed" notes, in the store's own currency. Empty when nothing is known.
+        const NOTE_PERIODS = { day: 'yesterday', week: 'last week', month: 'last month' };
+        function priceNotes(p) {
+            const current = p.original_price != null ? p.original_price : p.price;
+            return (p.price_notes || []).map(([period, old, date]) => {
+                const down = current < old;
+                const percent = Math.abs(current - old) / old * 100;
+                const was = p.original_price != null ? `${old.toFixed(2)} ${p.original_currency}` : eur(old);
+                return `<div class="price-note ${down ? 'down' : 'up'}" title="${esc(was)} on ${esc(date)}">${down ? '↓' : '↑'} ${percent < 0.1 ? '&lt;0.1' : percent.toFixed(1)}% since ${NOTE_PERIODS[period]} (was ${esc(was)})</div>`;
+            }).join('');
         }
 
         // Groups products by device model (or by exact configuration) and keeps
@@ -1269,7 +1285,7 @@ VIEWS_JS = r"""
                             <div class="sub">${esc(specParts(best).join(' • '))}</div>
                         </td>
                         <td>${winners}</td>
-                        <td class="num"><span class="price">${eur(best.price)}</span>${original ? `<div class="sub">${esc(original)}</div>` : ''}</td>
+                        <td class="num"><span class="price">${eur(best.price)}</span>${original ? `<div class="sub">${esc(original)}</div>` : ''}${priceNotes(best)}</td>
                         <td class="num">${g.ranked.length === 1 ? '<span class="sub">only sold here</span>' : otherCell(next)}</td>
                         <td class="num">${otherCell(worst)}</td>
                     </tr>`;
@@ -1312,7 +1328,7 @@ VIEWS_JS = r"""
                             : `${diffText(p, g.best)} vs ${esc(g.best.country)}`;
                         return `<a class="cat-row" href="${esc(p.url)}" target="_blank" title="${esc(p.name)}">
                             <div><div class="cat-name">${esc(g.device)}</div><div class="sub">${esc(specParts(p).join(' • '))}</div></div>
-                            <div class="cat-price"><div class="price">${eur(p.price)}</div><div class="sub">${verdict}</div></div>
+                            <div class="cat-price"><div class="price">${eur(p.price)}</div><div class="sub">${verdict}</div>${priceNotes(p)}</div>
                         </a>`;
                     }).join('') + '</div>';
                 }).join('');
@@ -1377,6 +1393,7 @@ VIEWS_JS = r"""
                             <div class="price">${eur(best.price)}</div>
                             ${original ? `<div class="price-eur">${esc(original)}</div>` : ''}
                         </div>
+                        ${priceNotes(best)}
                         <div class="pick-where">Cheapest in<br>${chips}</div>
                     </div>
                 </div>`;
@@ -1801,6 +1818,7 @@ def generate_html(all_products):
                             <div class="price">€${{p.price.toFixed(2)}}</div>
                             ${{showOriginal ? `<div class="price-eur">${{p.original_price.toFixed(2)}} ${{p.original_currency}}</div>` : ''}}
                         </div>
+                        ${{priceNotes(p)}}
                     </div>
                 `;
                 container.appendChild(card);
@@ -1879,6 +1897,7 @@ def main():
                 master_errors.append(f"CRITICAL: Failed to fetch {country}: {e}")
 
     master_errors.extend(retry_unresolved_detail_specs(all_items))
+    apply_price_history(all_items, datetime.now(timezone.utc).date())
     generate_html(all_items)
     
     # --- Statistics Output ---

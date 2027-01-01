@@ -9,6 +9,7 @@ from metrics_gate import compare_metrics
 
 ALLOWED_TRACKED_CHANGES = {"scraper/scraper.py", "index.html"}
 IGNORED_STATUS_PATHS = {
+    "data/price_history.json",  # updated by every scrape; only the daily job commits it
     "current-metrics.json",
     "current-report.txt",
     "repaired-metrics.json",
