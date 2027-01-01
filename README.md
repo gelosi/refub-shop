@@ -49,13 +49,13 @@ Run the verifier only:
 python3 scraper/verify_data.py
 ```
 
-Run the local pagination regression tests (using the environment and Chromium installed by `run_scraper.sh`):
+Run the local regression tests (using the environment and Chromium installed by `run_scraper.sh`):
 
 ```bash
 .venv/bin/python3 -m unittest discover -s scraper -p 'test_*.py' -v
 ```
 
-These tests use local HTML fixtures to check listing pagination, including delayed page updates and repeated pages. The data verifier checks RAM and storage completeness in the generated output; it cannot detect products omitted during collection.
+These tests cover listing pagination, images for tiles that have not scrolled into view, category overlap, and verifier failures. The data verifier checks RAM and storage completeness, missing image URLs, duplicate country/SKU listings, and invalid prices. It exits with a nonzero status when these checks fail or the dataset is empty. It cannot detect products omitted during collection; the scraper separately compares collected tiles with Apple's advertised listings.
 
 ## Where To Look Next
 

@@ -11,6 +11,11 @@ import urllib.request
 from html import unescape, escape
 from urllib.parse import urljoin
 
+if __package__:
+    from .verify_data import collect_metrics, product_identity
+else:
+    from verify_data import collect_metrics, product_identity
+
 def fetch_exchange_rates():
     try:
         url = "https://open.er-api.com/v6/latest/EUR"
@@ -772,6 +777,57 @@ def device_filter_label(product):
     return device_type
 
 
+def extract_listing_images(soup):
+    """Read image URLs even for tiles whose lazy image DOM has not been created."""
+    images = {}
+    for script in soup.find_all("script"):
+        text = script.get_text()
+        match = re.search(r"\bwindow\.REFURB_GRID_BOOTSTRAP\s*=\s*", text)
+        if not match:
+            continue
+        data, _ = json.JSONDecoder().raw_decode(text[match.end():])
+        for tile in data.get("tiles") or []:
+            url = tile.get("productDetailsUrl")
+            sources = tile.get("image", {}).get("sources", [])
+            # Match the 800px JPEG used by the rendered grid where available.
+            sources = sorted(sources, key=lambda source: source.get("type") != "image/jpeg")
+            for source in sources:
+                srcset = source.get("srcSet", "").strip()
+                if url and srcset:
+                    images[product_identity({"url": url})[1]] = srcset.split(",")[0].split()[0]
+                    break
+    return images
+
+
+def extract_listing_image(tile, images):
+    link = tile.select_one("h3 a")
+    if link and link.get("href"):
+        image = images.get(product_identity({"url": link["href"]})[1])
+        if image:
+            return image
+    img = tile.select_one("img")
+    if img:
+        for attr in ("src", "data-src", "data-image-src", "srcset", "data-srcset"):
+            value = img.get(attr, "").strip()
+            if value:
+                return value.split(",")[0].split()[0]
+    return ""
+
+
+def deduplicate_products(products):
+    """Merge category overlap without combining offers from different countries."""
+    unique = {}
+    for product in products:
+        key = product_identity(product)
+        if key not in unique:
+            unique[key] = dict(product)
+        else:
+            existing = unique[key]
+            existing["image"] = existing.get("image") or product.get("image", "")
+            existing["specs"] = merge_specs(existing["specs"], product["specs"])
+    return list(unique.values())
+
+
 def collect_listing_tiles(page):
     """Follow Apple's numbered grid and wait for the products to change after each click."""
     tiles = []
@@ -830,6 +886,7 @@ def fetch_store_data(country_code, config):
                 continue
 
             source = BeautifulSoup(response.text(), "html.parser")
+            images = extract_listing_images(source)
             expected = len(source.select(".rf-refurb-category-grid-no-js h3 a"))
             tiles = collect_listing_tiles(page)
             if expected and len(tiles) != expected:
@@ -846,20 +903,7 @@ def fetch_store_data(country_code, config):
                     name = normalize_text(title_elem.get_text(strip=True))
                     item_url = urljoin(config['base_url'], title_elem['href'])
                     
-                    # Image
-                    img_elem = tile.select_one('img')
-                    image = ""
-                    if img_elem:
-                        image = (
-                            img_elem.get('src')
-                            or img_elem.get('data-src')
-                            or img_elem.get('data-image-src')
-                            or ""
-                        )
-                        if not image:
-                            srcset = img_elem.get('srcset') or img_elem.get('data-srcset') or ""
-                            if srcset:
-                                image = srcset.split(",")[0].strip().split(" ")[0]
+                    image = extract_listing_image(tile, images)
                     
                     # Price Parsing
                     price = 0
@@ -930,6 +974,9 @@ def fetch_store_data(country_code, config):
         page.close()
         all_category_items.extend(items)
 
+    original_count = len(all_category_items)
+    all_category_items = deduplicate_products(all_category_items)
+    print(f"  Removed {original_count - len(all_category_items)} duplicate listings ({country_code})")
     country_errors.extend(enrich_products_with_detail_specs(all_category_items, country_code, browser))
     all_category_items = [apply_known_overrides(p) for p in all_category_items]
     browser.close()
@@ -1085,14 +1132,12 @@ def generate_html(all_products):
         if missing_ipad_storage:
             issue_lines.append(f"iPad missing storage: {missing_ipad_storage / len(ipads) * 100:.1f}%")
 
-    other_devices = [p for p in all_products if p.get('category') not in {'mac', 'iphone', 'ipad'}]
-    if other_devices:
-        missing_other_prices = sum(
-            1 for p in other_devices
-            if not isinstance(p.get('price'), (int, float)) or p.get('price') <= 0
-        )
-        if missing_other_prices:
-            issue_lines.append(f"Other devices missing price: {missing_other_prices / len(other_devices) * 100:.1f}%")
+    metrics = collect_metrics(all_products)
+    for label, key in [("Missing image URLs", "missing_images"),
+                       ("Duplicate products", "duplicate_products"),
+                       ("Missing or invalid prices", "invalid_prices")]:
+        if metrics[key]:
+            issue_lines.append(f"{label}: {metrics[key]}")
 
     issue_stats_html = ""
     if issue_lines:

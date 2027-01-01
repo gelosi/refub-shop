@@ -1,11 +1,20 @@
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 
 PRODUCTS_PATTERN = re.compile(r"const products = (\[.*?\]);", re.DOTALL)
+
+
+def product_identity(product):
+    """Identify a store's SKU independently of category, slug, and tracking query."""
+    path = unquote(urlsplit(product.get("url") or "").path).rstrip("/").casefold()
+    match = re.search(r"/shop/product/([^/]+/[^/]+)(?:/|$)", path)
+    return product.get("country", "").upper(), match.group(1) if match else path
 
 
 def load_products(index_path):
@@ -31,6 +40,23 @@ def collect_metrics(products, sample_limit=25):
         for p in ram_applicable
         if isinstance(p["specs"]["ram"], int) and p["specs"]["ram"] > 512
     ]
+    missing_image_products = [
+        p for p in products
+        if not isinstance(p.get("image"), str) or not p["image"].strip()
+    ]
+    invalid_price_products = [
+        p for p in products
+        if not isinstance(p.get("price"), (int, float))
+        or not math.isfinite(p["price"])
+        or p["price"] <= 0
+    ]
+    seen = set()
+    duplicate_products = []
+    for product in products:
+        key = product_identity(product)
+        if key in seen:
+            duplicate_products.append(product)
+        seen.add(key)
 
     return {
         "total_products": total,
@@ -49,6 +75,17 @@ def collect_metrics(products, sample_limit=25):
             else 0.0
         ),
         "implausible_ram": len(implausible_ram_products),
+        "missing_images": len(missing_image_products),
+        "duplicate_products": len(duplicate_products),
+        "invalid_prices": len(invalid_price_products),
+        "sample_missing_images": [
+            {"name": p["name"], "country": p["country"], "url": p["url"]}
+            for p in missing_image_products[:sample_limit]
+        ],
+        "sample_duplicates": [
+            {"name": p["name"], "country": p["country"], "url": p["url"]}
+            for p in duplicate_products[:sample_limit]
+        ],
         "sample_missing_ram": [
             {"name": p["name"], "country": p["country"]}
             for p in missing_ram_products[:sample_limit]
@@ -87,6 +124,9 @@ def print_report(metrics):
         print("Missing SSD (mac/ipad/iphone/appletv): 0")
 
     print(f"Implausible RAM values (>512 GB): {metrics['implausible_ram']}")
+    print(f"Missing image URLs: {metrics['missing_images']}")
+    print(f"Duplicate products (country/SKU): {metrics['duplicate_products']}")
+    print(f"Invalid or missing prices: {metrics['invalid_prices']}")
 
     print("\nSample Missing RAM (max 25):")
     for product in metrics["sample_missing_ram"]:
@@ -102,6 +142,13 @@ def print_report(metrics):
             print(
                 f"- {product['ram']} GB | {product['name']} ({product['country']})"
             )
+
+    for label, key in [("Missing image URLs", "sample_missing_images"),
+                       ("Duplicate products", "sample_duplicates")]:
+        if metrics[key]:
+            print(f"\n{label} (max 25):")
+            for product in metrics[key]:
+                print(f"- {product['name']} ({product['country']}) | {product['url']}")
 
 
 def verify(index_path="index.html", as_json=False):
@@ -129,11 +176,16 @@ def main():
     args = parser.parse_args()
 
     try:
-        verify(index_path=args.index, as_json=args.json)
+        metrics = verify(index_path=args.index, as_json=args.json)
     except Exception as exc:
         print(f"Verification failed: {exc}")
         return 1
-    return 0
+    return int(not metrics["total_products"] or any(
+        metrics[key] for key in (
+            "missing_ram", "missing_ssd", "implausible_ram", "missing_images",
+            "duplicate_products", "invalid_prices",
+        )
+    ))
 
 
 if __name__ == "__main__":
