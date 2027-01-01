@@ -112,8 +112,6 @@ DETAIL_SPEC_SECTION_WINDOW = 1800
 DETAIL_FETCH_RETRIES = 3
 DETAIL_FETCH_BACKOFF_SECONDS = 0.75
 DETAIL_FETCH_THROTTLE_SECONDS = 0.35
-LISTING_SCROLL_STEPS = 6
-LISTING_SCROLL_DELAY_SECONDS = 0.65
 LISTING_SETTLE_SECONDS = 0.8
 DETAIL_SCROLL_STEPS = 4
 DETAIL_SCROLL_DELAY_SECONDS = 0.25
@@ -774,6 +772,38 @@ def device_filter_label(product):
     return device_type
 
 
+def collect_listing_tiles(page):
+    """Follow Apple's numbered grid and wait for the products to change after each click."""
+    tiles = []
+    seen = set()
+    links = LISTING_TILE_SELECTOR + " h3 a"
+    if not page.locator(LISTING_TILE_SELECTOR).count():
+        return tiles
+    while True:
+        page.locator(LISTING_TILE_SELECTOR).last.scroll_into_view_if_needed(timeout=10000)
+        soup = BeautifulSoup(page.content(), "html.parser")
+        batch = soup.select(LISTING_TILE_SELECTOR)
+        first_link = soup.select_one(links)
+        if first_link is None or not first_link.get("href"):
+            raise RuntimeError("Listing page has no product link")
+        first = first_link["href"]
+        if first in seen:
+            raise RuntimeError(f"Repeated listing page starting with {first}")
+        seen.add(first)
+        tiles.extend(batch)
+        next_button = page.locator('[data-analytics-pagination="next"]:visible').first
+        if not next_button.count() or not next_button.is_enabled():
+            return tiles
+        next_button.click(timeout=10000)
+        page.wait_for_function(
+            """([selector, old]) => {
+                const link = document.querySelector(selector)
+                return link && link.getAttribute('href') !== old
+            }""",
+            arg=[links, first], timeout=15000,
+        )
+
+
 def fetch_store_data(country_code, config):
     print(f"Fetching data for {country_code}...")
     playwright = sync_playwright().start()
@@ -790,7 +820,7 @@ def fetch_store_data(country_code, config):
         items = []
         
         try:
-            page.goto(url, timeout=60000, wait_until="domcontentloaded")
+            response = page.goto(url, timeout=60000, wait_until="domcontentloaded")
             wait_for_page_settle(page, selector=LISTING_TILE_SELECTOR, timeout=15000, settle_seconds=LISTING_SETTLE_SECONDS)
             
             # Check if 404 or redirect to home (some categories might be missing in some countries)
@@ -799,18 +829,14 @@ def fetch_store_data(country_code, config):
                 page.close()
                 continue
 
-            # Incremental scroll to trigger lazy loading
-            for _ in range(LISTING_SCROLL_STEPS): 
-                page.evaluate("window.scrollBy(0, 1000)")
-                time.sleep(LISTING_SCROLL_DELAY_SECONDS)
-            wait_for_page_settle(page, selector=LISTING_TILE_SELECTOR, timeout=10000, settle_seconds=LISTING_SETTLE_SECONDS)
-                
-            content = page.content()
-            soup = BeautifulSoup(content, 'html.parser')
-            
-            # Select product tiles
-            tiles = soup.select(LISTING_TILE_SELECTOR)
-            
+            source = BeautifulSoup(response.text(), "html.parser")
+            expected = len(source.select(".rf-refurb-category-grid-no-js h3 a"))
+            tiles = collect_listing_tiles(page)
+            if expected and len(tiles) != expected:
+                country_errors.append(
+                    f"{country_code} {category}: collected {len(tiles)} of {expected} advertised products"
+                )
+
             for tile in tiles:
                 try:
                     title_elem = tile.select_one('h3 a')

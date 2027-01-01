@@ -49,6 +49,14 @@ Run the verifier only:
 python3 scraper/verify_data.py
 ```
 
+Run the local pagination regression tests (using the environment and Chromium installed by `run_scraper.sh`):
+
+```bash
+.venv/bin/python3 -m unittest discover -s scraper -p 'test_*.py' -v
+```
+
+These tests use local HTML fixtures to check listing pagination, including delayed page updates and repeated pages. The data verifier checks RAM and storage completeness in the generated output; it cannot detect products omitted during collection.
+
 ## Where To Look Next
 
 - Human-facing output: [index.html](index.html)
